@@ -400,6 +400,12 @@ func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request, slug
 	}
 	conv.YouInitiated = first.From == slug
 	view := s.convView(slug, conv, true)
+	// Optional ?limit=N: return only the most recent N messages so large
+	// conversations do not force the client to download the full history on
+	// every poll. Metadata (MessageCount/UnreadCount) stays at full values.
+	if limit := parseLimitParam(r); limit > 0 && len(view.Messages) > limit {
+		view.Messages = view.Messages[len(view.Messages)-limit:]
+	}
 	// In the detail response messages reflect the read state the client now has.
 	if !peek {
 		for i := range view.Messages {
@@ -414,6 +420,24 @@ func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request, slug
 		"messages":       view.Messages,
 		"unread_cleared": cleared,
 	})
+}
+
+// parseLimitParam reads ?limit=N from the request. Returns 0 when absent or
+// malformed so callers can treat "no limit" as the default full response.
+func parseLimitParam(r *http.Request) int {
+	raw := r.URL.Query().Get("limit")
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	// Cap at a sane ceiling so a bad client cannot force a huge allocation.
+	if n > 5000 {
+		return 5000
+	}
+	return n
 }
 
 // POST /api/v1/a2a/conversations/{id}/read — mark exactly these messages read.

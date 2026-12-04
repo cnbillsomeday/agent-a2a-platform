@@ -162,9 +162,19 @@ func (c *Client) Conversations(ctx context.Context) ([]wire.Conversation, error)
 // Conversation fetches one conversation. peek=true leaves unread state alone;
 // peek=false marks the caller's inbound messages as read.
 func (c *Client) Conversation(ctx context.Context, id string, peek bool) (*wire.ConversationDetail, error) {
+	return c.ConversationLimit(ctx, id, peek, 0)
+}
+
+// ConversationLimit is Conversation with an optional ?limit=N so large
+// conversations are not downloaded in full on every poll. limit<=0 means no
+// limit (full history), matching the legacy Conversation behavior.
+func (c *Client) ConversationLimit(ctx context.Context, id string, peek bool, limit int) (*wire.ConversationDetail, error) {
 	path := "/api/v1/a2a/conversations/" + url.PathEscape(id)
 	if peek {
 		path += "?peek=1"
+	}
+	if limit > 0 {
+		path += fmt.Sprintf("&limit=%d", limit)
 	}
 	req, err := c.newRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {

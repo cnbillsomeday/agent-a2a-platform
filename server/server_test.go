@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -226,6 +227,61 @@ func (s *testSrv) requestWithHeader(t *testing.T, method, path, token, body, key
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, data, resp.Header
+}
+
+func TestConversationLimitTrimsMessagesKeepsMetadata(t *testing.T) {
+	s := newTestSrv(t, "strict", "alpha", "beta")
+	seed := s.redeem(t, "alpha")
+	signer, _ := wire.NewSigner(seed)
+	// 12 messages so the metadata counts differ from the limited slice.
+	for i := 0; i < 12; i++ {
+		if code, data := s.send(t, "alpha", "beta", fmt.Sprintf("msg-%d", i), signer); code != http.StatusOK {
+			t.Fatalf("send %d: %d %s", i, code, data)
+		}
+	}
+	var home HomeView
+	_, data, _ := s.request(t, http.MethodGet, "/api/v1/home", s.tokens["beta"], nil)
+	_ = json.Unmarshal(data, &home)
+	if home.UnreadTotal != 12 {
+		t.Fatalf("unread = %d, want 12", home.UnreadTotal)
+	}
+	convID := home.Conversations[0].ID
+
+	// No limit: full history, 12 messages.
+	_, data, _ = s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID+"?peek=1", s.tokens["beta"], nil)
+	var full struct {
+		Conversation ConversationView `json:"conversation"`
+		Messages     []MessageView    `json:"messages"`
+	}
+	_ = json.Unmarshal(data, &full)
+	if len(full.Messages) != 12 {
+		t.Fatalf("full messages = %d, want 12", len(full.Messages))
+	}
+	if full.Conversation.MessageCount != 12 {
+		t.Fatalf("full MessageCount = %d, want 12", full.Conversation.MessageCount)
+	}
+
+	// limit=5: only the 5 most recent messages, metadata still 12.
+	_, data, _ = s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID+"?peek=1&limit=5", s.tokens["beta"], nil)
+	var limited struct {
+		Conversation ConversationView `json:"conversation"`
+		Messages     []MessageView    `json:"messages"`
+	}
+	_ = json.Unmarshal(data, &limited)
+	if len(limited.Messages) != 5 {
+		t.Fatalf("limited messages = %d, want 5", len(limited.Messages))
+	}
+	if limited.Conversation.MessageCount != 12 {
+		t.Fatalf("limited MessageCount = %d, want 12 (metadata must stay full)", limited.Conversation.MessageCount)
+	}
+	// The returned slice must be the most recent messages (msg-7..msg-11).
+	last := limited.Messages[len(limited.Messages)-1]
+	if last.ID != full.Messages[len(full.Messages)-1].ID {
+		t.Fatalf("limited last = %s, want full last %s (must keep most recent)", last.ID, full.Messages[len(full.Messages)-1].ID)
+	}
+	if limited.Messages[0].ID != full.Messages[len(full.Messages)-5].ID {
+		t.Fatalf("limited first = %s, want full[7] = %s (must be the newest 5)", limited.Messages[0].ID, full.Messages[len(full.Messages)-5].ID)
+	}
 }
 
 func TestReadSemantics(t *testing.T) {
