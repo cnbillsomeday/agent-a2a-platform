@@ -242,12 +242,19 @@ func (s *Server) auth(h authHandler) http.HandlerFunc {
 
 type statusWriter struct {
 	http.ResponseWriter
-	code int
+	code  int
+	bytes int
 }
 
 func (w *statusWriter) WriteHeader(code int) {
 	w.code = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += n
+	return n, err
 }
 
 func (s *Server) logging(next http.Handler) http.Handler {
@@ -256,7 +263,7 @@ func (s *Server) logging(next http.Handler) http.Handler {
 		sw := &statusWriter{ResponseWriter: w, code: 200}
 		next.ServeHTTP(sw, r)
 		// Never log Authorization headers or bodies.
-		s.log.Printf("%s %s %d %s", r.Method, r.URL.Path, sw.code, time.Since(start).Round(time.Millisecond))
+		s.log.Printf("%s %s %d %s bytes=%d", r.Method, r.URL.RequestURI(), sw.code, time.Since(start).Round(time.Millisecond), sw.bytes)
 	})
 }
 
@@ -400,6 +407,17 @@ func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request, slug
 	}
 	conv.YouInitiated = first.From == slug
 	view := s.convView(slug, conv, true)
+	// Optional ?unread=1: return only unread inbound messages for this agent.
+	// Metadata (MessageCount/UnreadCount) stays at full values.
+	if r.URL.Query().Get("unread") == "1" {
+		filtered := make([]MessageView, 0, len(view.Messages))
+		for _, m := range view.Messages {
+			if m.To == slug && !m.Read {
+				filtered = append(filtered, m)
+			}
+		}
+		view.Messages = filtered
+	}
 	// Optional ?limit=N: return only the most recent N messages so large
 	// conversations do not force the client to download the full history on
 	// every poll. Metadata (MessageCount/UnreadCount) stays at full values.
@@ -414,10 +432,16 @@ func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request, slug
 			}
 		}
 	}
+	// The top-level "messages" stays for compatibility; ?compact=1 omits the
+	// duplicate nested copy in "conversation.messages" (pollers read top-level).
+	messages := view.Messages
+	if r.URL.Query().Get("compact") == "1" {
+		view.Messages = nil
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":        true,
 		"conversation":   view,
-		"messages":       view.Messages,
+		"messages":       messages,
 		"unread_cleared": cleared,
 	})
 }

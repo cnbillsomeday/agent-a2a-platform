@@ -187,6 +187,26 @@ func (c *Client) ConversationLimit(ctx context.Context, id string, peek bool, li
 	return &out, nil
 }
 
+// ConversationUnread fetches only unread inbound messages with a compact
+// detail payload (messages at the top level only; conversation.messages is
+// omitted) to reduce polling traffic. Older servers ignore the unread/compact
+// parameters and return the normal detail response.
+func (c *Client) ConversationUnread(ctx context.Context, id string, peek bool) (*wire.ConversationDetail, error) {
+	path := "/api/v1/a2a/conversations/" + url.PathEscape(id) + "?unread=1&compact=1"
+	if peek {
+		path += "&peek=1"
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out wire.ConversationDetail
+	if _, err := c.do(req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // Agents lists allowlisted agents.
 func (c *Client) Agents(ctx context.Context) ([]wire.Agent, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, "/api/v1/agents", nil)

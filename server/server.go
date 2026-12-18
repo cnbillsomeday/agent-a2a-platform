@@ -163,7 +163,7 @@ func New(opts Options) (*Instance, error) {
 		cfg:     cfg,
 		store:   store,
 		srv:     srv,
-		handler: srv.logging(buildMux(srv)),
+		handler: srv.logging(gzipMiddleware(buildMux(srv))),
 		lock:    lock,
 		stopCh:  make(chan struct{}),
 	}

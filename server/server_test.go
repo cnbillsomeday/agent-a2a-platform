@@ -4,6 +4,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -282,6 +283,93 @@ func TestConversationLimitTrimsMessagesKeepsMetadata(t *testing.T) {
 	if limited.Messages[0].ID != full.Messages[len(full.Messages)-5].ID {
 		t.Fatalf("limited first = %s, want full[7] = %s (must be the newest 5)", limited.Messages[0].ID, full.Messages[len(full.Messages)-5].ID)
 	}
+}
+
+func TestConversationUnreadCompactAndGzip(t *testing.T) {
+	s := newTestSrv(t, "strict", "alpha", "beta")
+	seed := s.redeem(t, "alpha")
+	signer, _ := wire.NewSigner(seed)
+	for i := 0; i < 3; i++ {
+		if code, data := s.send(t, "alpha", "beta", fmt.Sprintf("old-%d", i), signer); code != http.StatusOK {
+			t.Fatalf("send old %d: %d %s", i, code, data)
+		}
+	}
+	var home HomeView
+	_, data, _ := s.request(t, http.MethodGet, "/api/v1/home", s.tokens["beta"], nil)
+	_ = json.Unmarshal(data, &home)
+	convID := home.Conversations[0].ID
+	if code, data, _ := s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID, s.tokens["beta"], nil); code != http.StatusOK {
+		t.Fatalf("read old: %d %s", code, data)
+	}
+	for i := 0; i < 2; i++ {
+		if code, data := s.send(t, "alpha", "beta", fmt.Sprintf("new-%d", i), signer); code != http.StatusOK {
+			t.Fatalf("send new %d: %d %s", i, code, data)
+		}
+	}
+
+	code, data, _ := s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID+"?peek=1&unread=1&compact=1", s.tokens["beta"], nil)
+	if code != http.StatusOK {
+		t.Fatalf("unread compact: %d %s", code, data)
+	}
+	var compact struct {
+		Conversation map[string]json.RawMessage `json:"conversation"`
+		Messages     []MessageView              `json:"messages"`
+	}
+	if err := json.Unmarshal(data, &compact); err != nil {
+		t.Fatalf("decode compact: %v", err)
+	}
+	if len(compact.Messages) != 2 {
+		t.Fatalf("unread messages = %d, want 2", len(compact.Messages))
+	}
+	for _, m := range compact.Messages {
+		if m.To != "beta" || m.Read {
+			t.Fatalf("unexpected message in unread response: %+v", m)
+		}
+	}
+	if _, ok := compact.Conversation["messages"]; ok {
+		t.Fatalf("compact response still contains conversation.messages")
+	}
+	var msgCount, unreadCount int
+	_ = json.Unmarshal(compact.Conversation["message_count"], &msgCount)
+	_ = json.Unmarshal(compact.Conversation["unread_count"], &unreadCount)
+	if msgCount != 5 || unreadCount != 2 {
+		t.Fatalf("metadata message_count=%d unread_count=%d, want 5/2", msgCount, unreadCount)
+	}
+
+	_, data, _ = s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID+"?peek=1", s.tokens["beta"], nil)
+	var full struct {
+		Conversation struct {
+			Messages []MessageView `json:"messages"`
+		} `json:"conversation"`
+		Messages []MessageView `json:"messages"`
+	}
+	if err := json.Unmarshal(data, &full); err != nil {
+		t.Fatalf("decode full: %v", err)
+	}
+	if len(full.Messages) != 5 || len(full.Conversation.Messages) != 5 {
+		t.Fatalf("full messages=%d nested=%d, want 5/5", len(full.Messages), len(full.Conversation.Messages))
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, s.base+"/api/v1/home", nil)
+	req.Header.Set("Authorization", "Bearer "+s.tokens["beta"])
+	req.Header.Set("Accept-Encoding", "gzip")
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("gzip request: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", resp.Header.Get("Content-Encoding"))
+	}
+	zr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	if _, err := io.ReadAll(zr); err != nil {
+		t.Fatalf("read gzip body: %v", err)
+	}
+	_ = zr.Close()
 }
 
 func TestReadSemantics(t *testing.T) {
