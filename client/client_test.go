@@ -180,3 +180,51 @@ func TestConversationPathEscapesID(t *testing.T) {
 		t.Fatalf("path traversal not escaped: %q", gotURI)
 	}
 }
+
+func TestHomeWaitSendsWaitAndDetectsSupport(t *testing.T) {
+	var gotURI, gotINM string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotURI = r.RequestURI
+		gotINM = r.Header.Get("If-None-Match")
+		w.Header().Set("X-A2A-LongPoll", "1")
+		w.Header().Set("ETag", `W/"abc"`)
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "token", 50*time.Millisecond)
+	home, etag, notModified, supported, err := c.HomeWait(context.Background(), `W/"abc"`, 2*time.Second)
+	if err != nil {
+		t.Fatalf("HomeWait: %v", err)
+	}
+	if !supported || !notModified || home != nil || etag != `W/"abc"` {
+		t.Fatalf("supported=%v notModified=%v home=%v etag=%q", supported, notModified, home, etag)
+	}
+	if gotURI != "/api/v1/home?wait=2" {
+		t.Fatalf("request URI = %q, want ?wait=2", gotURI)
+	}
+	if gotINM != `W/"abc"` {
+		t.Fatalf("If-None-Match = %q", gotINM)
+	}
+}
+
+func TestConversationUnreadRequestsBoundedBatch(t *testing.T) {
+	var gotURI string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotURI = r.RequestURI
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true, "messages": []any{}, "unread_total": 0, "unread_has_more": false,
+		})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "token", 5*time.Second)
+	if _, err := c.ConversationUnread(context.Background(), "c_1", true); err != nil {
+		t.Fatalf("ConversationUnread: %v", err)
+	}
+	for _, want := range []string{"unread=1", "compact=1", "limit=100", "peek=1"} {
+		if !strings.Contains(gotURI, want) {
+			t.Fatalf("request URI %q missing %s", gotURI, want)
+		}
+	}
+}

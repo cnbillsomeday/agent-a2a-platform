@@ -75,11 +75,16 @@ type Home struct {
 }
 
 // ConversationDetail is the single-conversation response.
+//
+// UnreadTotal/UnreadHasMore are populated for unread-only responses by servers
+// that bound the returned batch (older servers omit them, leaving zero/false).
 type ConversationDetail struct {
 	Success       bool         `json:"success"`
 	Conversation  Conversation `json:"conversation"`
 	Messages      []Message    `json:"messages"`
 	UnreadCleared int          `json:"unread_cleared"`
+	UnreadTotal   int          `json:"unread_total,omitempty"`
+	UnreadHasMore bool         `json:"unread_has_more,omitempty"`
 }
 
 // SendRequest is the POST /a2a/{peer} body. Content is signed as-is.

@@ -167,6 +167,7 @@ func New(opts Options) (*Instance, error) {
 		lock:    lock,
 		stopCh:  make(chan struct{}),
 	}
+	srv.stopCh = inst.stopCh
 	return inst, nil
 }
 
@@ -202,8 +203,10 @@ func (i *Instance) Start() error {
 		Handler:           i.handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// Long-poll home requests (up to maxHomeWait = 45s) write after the
+		// wait ends, so the write deadline must exceed that.
+		WriteTimeout: 75 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	i.wg.Add(1)
@@ -223,11 +226,12 @@ func (i *Instance) Start() error {
 
 // Stop gracefully shuts the server down and releases the data directory lock.
 func (i *Instance) Stop(ctx context.Context) error {
+	// Wake long-poll handlers first so Shutdown does not wait for them.
+	i.stopOnce.Do(func() { close(i.stopCh) })
 	var err error
 	if i.httpSrv != nil {
 		err = i.httpSrv.Shutdown(ctx)
 	}
-	i.stopOnce.Do(func() { close(i.stopCh) })
 	i.wg.Wait()
 	if i.srv != nil && i.srv.presence != nil {
 		i.srv.presence.Close()

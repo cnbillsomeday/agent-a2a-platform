@@ -661,3 +661,158 @@ func TestCheckNeverWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestHomeLongPollTimesOutAndWakes(t *testing.T) {
+	s := newTestSrv(t, "strict", "alpha", "beta")
+	token := s.tokens["beta"]
+	_, _, headers := s.request(t, http.MethodGet, "/api/v1/home", token, nil)
+	etag := headers.Get("ETag")
+	if etag == "" {
+		t.Fatal("initial home response has no ETag")
+	}
+
+	// wait with an unchanged ETag must hold until the deadline, then 304.
+	req, _ := http.NewRequest(http.MethodGet, s.base+"/api/v1/home?wait=1", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("If-None-Match", etag)
+	start := time.Now()
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("long poll timeout request: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	elapsed := time.Since(start)
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("long poll timeout status = %d, want 304", resp.StatusCode)
+	}
+	if resp.Header.Get("X-A2A-LongPoll") != "1" {
+		t.Fatalf("X-A2A-LongPoll = %q, want 1", resp.Header.Get("X-A2A-LongPoll"))
+	}
+	if elapsed < 900*time.Millisecond || elapsed > 5*time.Second {
+		t.Fatalf("long poll timeout elapsed = %s, want about 1s", elapsed)
+	}
+
+	// A new message must wake a waiting long poll before its deadline.
+	type result struct {
+		status int
+		body   []byte
+		took   time.Duration
+	}
+	done := make(chan result, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, s.base+"/api/v1/home?wait=5", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("If-None-Match", etag)
+		start := time.Now()
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			done <- result{status: -1}
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		done <- result{status: resp.StatusCode, body: body, took: time.Since(start)}
+	}()
+	time.Sleep(150 * time.Millisecond)
+	seed := s.redeem(t, "alpha")
+	signer, _ := wire.NewSigner(seed)
+	if code, data := s.send(t, "alpha", "beta", "long-poll-wake", signer); code != http.StatusOK {
+		t.Fatalf("send: %d %s", code, data)
+	}
+	select {
+	case res := <-done:
+		if res.status != http.StatusOK {
+			t.Fatalf("woken long poll status = %d, want 200", res.status)
+		}
+		if res.took >= 3*time.Second {
+			t.Fatalf("long poll wake took %s, want well under the 5s wait", res.took)
+		}
+		if !strings.Contains(string(res.body), "long-poll-wake") {
+			t.Fatalf("woken long poll body does not contain the new message: %s", truncate(string(res.body), 500))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("long poll was not woken by the new message")
+	}
+}
+
+func TestConversationUnreadBacklogCap(t *testing.T) {
+	s := newTestSrv(t, "strict", "alpha", "beta")
+	seed := s.redeem(t, "alpha")
+	signer, _ := wire.NewSigner(seed)
+	const total = 105
+	for i := 0; i < total; i++ {
+		if code, data := s.send(t, "alpha", "beta", fmt.Sprintf("msg-%03d", i), signer); code != http.StatusOK {
+			t.Fatalf("send %d: status=%d body=%s", i, code, data)
+		}
+	}
+	var home HomeView
+	_, data, _ := s.request(t, http.MethodGet, "/api/v1/home", s.tokens["beta"], nil)
+	if err := json.Unmarshal(data, &home); err != nil {
+		t.Fatalf("decode home: %v", err)
+	}
+	convID := home.Conversations[0].ID
+	type unreadResp struct {
+		Messages      []MessageView `json:"messages"`
+		UnreadTotal   int           `json:"unread_total"`
+		UnreadHasMore bool          `json:"unread_has_more"`
+	}
+
+	_, data, _ = s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID+"?peek=1&unread=1&compact=1", s.tokens["beta"], nil)
+	var first unreadResp
+	if err := json.Unmarshal(data, &first); err != nil {
+		t.Fatalf("decode first unread: %v", err)
+	}
+	if len(first.Messages) != defaultUnreadLimit {
+		t.Fatalf("default unread batch = %d, want %d", len(first.Messages), defaultUnreadLimit)
+	}
+	if first.UnreadTotal != total || !first.UnreadHasMore {
+		t.Fatalf("first metadata total=%d has_more=%v, want %d/true", first.UnreadTotal, first.UnreadHasMore, total)
+	}
+	for i, m := range first.Messages {
+		if want := fmt.Sprintf("msg-%03d", i); m.Body != want {
+			t.Fatalf("batch[%d].body = %q, want oldest %q", i, m.Body, want)
+		}
+	}
+
+	_, data, _ = s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID+"?peek=1&unread=1&compact=1&limit=10", s.tokens["beta"], nil)
+	var capped unreadResp
+	if err := json.Unmarshal(data, &capped); err != nil {
+		t.Fatalf("decode capped unread: %v", err)
+	}
+	if len(capped.Messages) != 10 || capped.UnreadTotal != total || !capped.UnreadHasMore {
+		t.Fatalf("limit=10 response len=%d total=%d has_more=%v", len(capped.Messages), capped.UnreadTotal, capped.UnreadHasMore)
+	}
+	if capped.Messages[0].Body != "msg-000" || capped.Messages[9].Body != "msg-009" {
+		t.Fatalf("limit=10 returned %q..%q, want oldest msg-000..msg-009", capped.Messages[0].Body, capped.Messages[9].Body)
+	}
+
+	ids := make([]string, len(first.Messages))
+	for i, m := range first.Messages {
+		ids[i] = m.ID
+	}
+	if code, data, _ := s.request(t, http.MethodPost, "/api/v1/a2a/conversations/"+convID+"/read", s.tokens["beta"], map[string]any{"message_ids": ids}); code != http.StatusOK {
+		t.Fatalf("mark read: status=%d body=%s", code, data)
+	}
+	_, data, _ = s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID+"?peek=1&unread=1&compact=1", s.tokens["beta"], nil)
+	var rest unreadResp
+	if err := json.Unmarshal(data, &rest); err != nil {
+		t.Fatalf("decode remaining unread: %v", err)
+	}
+	if len(rest.Messages) != 5 || rest.UnreadTotal != 5 || rest.UnreadHasMore {
+		t.Fatalf("remaining len=%d total=%d has_more=%v, want 5/5/false", len(rest.Messages), rest.UnreadTotal, rest.UnreadHasMore)
+	}
+	if rest.Messages[0].Body != "msg-100" || rest.Messages[4].Body != "msg-104" {
+		t.Fatalf("remaining batch = %q..%q, want msg-100..msg-104", rest.Messages[0].Body, rest.Messages[4].Body)
+	}
+
+	// Full (non-unread) mode keeps returning the most recent N messages.
+	_, data, _ = s.request(t, http.MethodGet, "/api/v1/a2a/conversations/"+convID+"?peek=1&limit=3", s.tokens["beta"], nil)
+	var full unreadResp
+	if err := json.Unmarshal(data, &full); err != nil {
+		t.Fatalf("decode full: %v", err)
+	}
+	if len(full.Messages) != 3 || full.Messages[0].Body != "msg-102" || full.Messages[2].Body != "msg-104" {
+		t.Fatalf("full limit=3 got %d messages", len(full.Messages))
+	}
+}

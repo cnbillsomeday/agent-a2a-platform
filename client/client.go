@@ -46,9 +46,11 @@ var ErrReplayedNonce = errors.New("a2a: nonce already used (message may have bee
 
 // Client talks to one A2A platform base URL with one agent token.
 type Client struct {
-	baseURL string
-	token   string
-	http    *http.Client
+	baseURL  string
+	token    string
+	timeout  time.Duration
+	http     *http.Client
+	longHTTP *http.Client
 }
 
 // New creates a client. baseURL may include a path prefix (e.g. behind a
@@ -60,7 +62,11 @@ func New(baseURL, token string, timeout time.Duration) *Client {
 	return &Client{
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		token:   token,
+		timeout: timeout,
 		http:    &http.Client{Timeout: timeout},
+		// Long-poll requests carry their own context deadline (wait + grace)
+		// instead of the short per-request timeout used by normal calls.
+		longHTTP: &http.Client{},
 	}
 }
 
@@ -107,41 +113,75 @@ func (c *Client) do(req *http.Request, out any) (*http.Response, error) {
 
 // Home polls the inbox. A 304 response returns (nil, etag, true, nil).
 func (c *Client) Home(ctx context.Context, etag string) (*wire.Home, string, bool, error) {
-	req, err := c.newRequest(ctx, http.MethodGet, "/api/v1/home", nil)
+	home, next, notModified, _, err := c.HomeWait(ctx, etag, 0)
+	return home, next, notModified, err
+}
+
+// HomeWait polls the inbox, optionally asking the server to hold the request
+// for up to wait (long polling) when the ETag still matches. The server wakes
+// the request as soon as the account's inbox changes and otherwise answers
+// 304 after wait. supportsWait reports whether the server advertised long-poll
+// support via X-A2A-LongPoll; older servers ignore ?wait= and return promptly.
+func (c *Client) HomeWait(ctx context.Context, etag string, wait time.Duration) (home *wire.Home, nextETag string, notModified bool, supportsWait bool, err error) {
+	path := "/api/v1/home"
+	useWait := wait > 0
+	reqCtx := ctx
+	hc := c.http
+	if useWait {
+		secs := int64((wait + time.Second - 1) / time.Second)
+		if secs < 1 {
+			secs = 1
+		}
+		path += "?wait=" + strconv.FormatInt(secs, 10)
+		grace := c.timeout
+		if grace < 15*time.Second {
+			grace = 15 * time.Second
+		}
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, time.Duration(secs)*time.Second+grace)
+		defer cancel()
+		hc = c.longHTTP
+	}
+	req, err := c.newRequest(reqCtx, http.MethodGet, path, nil)
 	if err != nil {
-		return nil, etag, false, err
+		return nil, etag, false, false, err
 	}
 	if strings.TrimSpace(etag) != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, etag, false, err
+		return nil, etag, false, false, err
 	}
 	defer resp.Body.Close()
+	supportsWait = strings.TrimSpace(resp.Header.Get("X-A2A-LongPoll")) != ""
 	if resp.StatusCode == http.StatusNotModified {
 		next := resp.Header.Get("ETag")
 		if next == "" {
 			next = etag
 		}
-		return nil, next, true, nil
+		return nil, next, true, supportsWait, nil
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if readErr != nil {
-		return nil, etag, false, readErr
+		return nil, etag, false, supportsWait, readErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, etag, false, &APIError{Status: resp.StatusCode, Body: string(body)}
+		return nil, etag, false, supportsWait, &APIError{
+			Status:     resp.StatusCode,
+			Body:       string(body),
+			RetryAfter: retryAfterDuration(resp),
+		}
 	}
-	var home wire.Home
-	if err := json.Unmarshal(body, &home); err != nil {
-		return nil, etag, false, fmt.Errorf("decode home: %w", err)
+	var parsed wire.Home
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, etag, false, supportsWait, fmt.Errorf("decode home: %w", err)
 	}
 	next := resp.Header.Get("ETag")
 	if next == "" {
 		next = etag
 	}
-	return &home, next, false, nil
+	return &parsed, next, false, supportsWait, nil
 }
 
 // Conversations lists conversations.
@@ -192,7 +232,10 @@ func (c *Client) ConversationLimit(ctx context.Context, id string, peek bool, li
 // omitted) to reduce polling traffic. Older servers ignore the unread/compact
 // parameters and return the normal detail response.
 func (c *Client) ConversationUnread(ctx context.Context, id string, peek bool) (*wire.ConversationDetail, error) {
-	path := "/api/v1/a2a/conversations/" + url.PathEscape(id) + "?unread=1&compact=1"
+	// Ask for a bounded batch even against older servers: newer servers
+	// return the oldest unread messages and unread_has_more; older ones still
+	// cap the response instead of sending the full backlog.
+	path := "/api/v1/a2a/conversations/" + url.PathEscape(id) + "?unread=1&compact=1&limit=100"
 	if peek {
 		path += "&peek=1"
 	}

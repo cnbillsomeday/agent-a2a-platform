@@ -44,6 +44,10 @@ type Store struct {
 	messages []*Message
 	retain   time.Duration
 	archive  *Archive
+
+	// change is closed and replaced on every mutation that can alter a
+	// client's view of the inbox. Long-poll requests wait on it via Changed.
+	change chan struct{}
 }
 
 // Snapshot returns a copy of the currently retained messages.
@@ -64,7 +68,7 @@ func (s *Store) SetArchive(a *Archive) {
 }
 
 func NewStore(path string, retain time.Duration) (*Store, error) {
-	s := &Store{path: path, retain: retain}
+	s := &Store{path: path, retain: retain, change: make(chan struct{})}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -126,7 +130,30 @@ func (s *Store) GC() (int, error) {
 	if n == 0 {
 		return 0, nil
 	}
-	return n, s.saveLocked()
+	err := s.saveLocked()
+	s.notifyLocked()
+	return n, err
+}
+
+// notifyLocked wakes every long-poll waiter after a state mutation.
+// Callers must hold s.mu.
+func (s *Store) notifyLocked() {
+	if s.change == nil {
+		s.change = make(chan struct{})
+	}
+	close(s.change)
+	s.change = make(chan struct{})
+}
+
+// Changed returns a channel that is closed on the next store mutation.
+// Callers capture it before reading state so no wakeup can be missed.
+func (s *Store) Changed() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.change == nil {
+		s.change = make(chan struct{})
+	}
+	return s.change
 }
 
 func randID(prefix string, n int) string {
@@ -183,6 +210,7 @@ func (s *Store) AddMessageSigned(from, to, body string, signed bool, sigState st
 		s.messages = s.messages[:len(s.messages)-1]
 		return nil, err
 	}
+	s.notifyLocked()
 	if s.archive != nil {
 		_ = s.archive.Append(m) // best effort: never fail a send on archive I/O
 	}
@@ -282,7 +310,9 @@ func (s *Store) Conversation(agent, id string, peek bool) ([]*Message, int, erro
 			}
 		}
 		if cleared > 0 {
-			if err := s.saveLocked(); err != nil {
+			err := s.saveLocked()
+			s.notifyLocked()
+			if err != nil {
 				return out, 0, err
 			}
 		}
@@ -331,7 +361,9 @@ func (s *Store) MarkRead(agent, id string, msgIDs []string) (int, error) {
 	if cleared == 0 {
 		return 0, nil
 	}
-	if err := s.saveLocked(); err != nil {
+	err := s.saveLocked()
+	s.notifyLocked()
+	if err != nil {
 		return 0, err
 	}
 	return cleared, nil

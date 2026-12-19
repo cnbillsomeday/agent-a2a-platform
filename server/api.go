@@ -37,6 +37,10 @@ type Server struct {
 	uiAvatarDir string
 	readState   *readState
 	cold        *coldArchive
+
+	// stopCh is closed when the instance starts shutting down so long-poll
+	// handlers return immediately instead of blocking Shutdown.
+	stopCh <-chan struct{}
 }
 
 func NewServer(cfg *Config, store *Store, logger *log.Logger, signModeOverride string) *Server {
@@ -299,7 +303,38 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleHome(w http.ResponseWriter, r *http.Request, slug string) {
+const maxHomeWait = 45 * time.Second
+
+// parseWaitParam reads ?wait=<seconds> for long polling, clamped to maxHomeWait.
+func parseWaitParam(r *http.Request) time.Duration {
+	raw := strings.TrimSpace(r.URL.Query().Get("wait"))
+	if raw == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	maxSecs := int(maxHomeWait / time.Second)
+	if secs > maxSecs {
+		secs = maxSecs
+	}
+	return time.Duration(secs) * time.Second
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	if strings.TrimSpace(ifNoneMatch) == "" {
+		return false
+	}
+	for _, cand := range strings.Split(ifNoneMatch, ",") {
+		if strings.TrimSpace(cand) == etag || strings.TrimSpace(cand) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) homePayload(slug string) (HomeView, string) {
 	// Lazy retention sweep keeps the 24h guarantee independent of the ticker.
 	_, _ = s.store.GC()
 	unread := s.store.UnreadTotal(slug)
@@ -326,18 +361,49 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request, slug string)
 	b, _ := json.Marshal(hashInput)
 	sum := sha256.Sum256(b)
 	etag := fmt.Sprintf(`W/"%x"`, sum[:12])
-	w.Header().Set("ETag", etag)
-	if inm := r.Header.Get("If-None-Match"); inm != "" {
-		for _, cand := range strings.Split(inm, ",") {
-			if strings.TrimSpace(cand) == etag || strings.TrimSpace(cand) == "*" {
-				w.Header().Set("Cache-Control", "no-store")
-				w.WriteHeader(http.StatusNotModified)
-				return
+	return payload, etag
+}
+
+func (s *Server) handleHome(w http.ResponseWriter, r *http.Request, slug string) {
+	wait := parseWaitParam(r)
+	inm := r.Header.Get("If-None-Match")
+	deadline := time.Now().Add(wait)
+	w.Header().Set("X-A2A-LongPoll", "1")
+	for {
+		// Capture the change channel before reading state so a mutation that
+		// lands during the read still wakes us immediately.
+		changed := s.store.Changed()
+		payload, etag := s.homePayload(slug)
+		if etagMatches(inm, etag) {
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", "no-store")
+			remaining := time.Until(deadline)
+			if wait > 0 && remaining > 0 {
+				timer := time.NewTimer(remaining)
+				select {
+				case <-changed:
+					timer.Stop()
+					continue
+				case <-timer.C:
+					w.WriteHeader(http.StatusNotModified)
+					return
+				case <-r.Context().Done():
+					timer.Stop()
+					return
+				case <-s.stopCh:
+					timer.Stop()
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
 			}
+			w.WriteHeader(http.StatusNotModified)
+			return
 		}
+		w.Header().Set("ETag", etag)
+		payload.ServerTime = time.Now().UTC().Format(time.RFC3339)
+		writeJSON(w, http.StatusOK, payload)
+		return
 	}
-	payload.ServerTime = time.Now().UTC().Format(time.RFC3339)
-	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, slug string) {
@@ -363,9 +429,18 @@ func (s *Server) handleConversations(w http.ResponseWriter, r *http.Request, slu
 	})
 }
 
+const (
+	// defaultUnreadLimit bounds an unread-only conversation detail response
+	// by default so a backlog cannot force a single huge poll response.
+	defaultUnreadLimit = 100
+	// maxUnreadLimit caps an explicit ?limit= on unread-only responses.
+	maxUnreadLimit = 1000
+)
+
 func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request, slug string) {
 	id := r.PathValue("id")
 	peek := r.URL.Query().Get("peek") == "1"
+	unreadOnly := r.URL.Query().Get("unread") == "1"
 	msgs, cleared, err := s.store.Conversation(slug, id, peek)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "conversation not found")
@@ -407,21 +482,38 @@ func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request, slug
 	}
 	conv.YouInitiated = first.From == slug
 	view := s.convView(slug, conv, true)
-	// Optional ?unread=1: return only unread inbound messages for this agent.
-	// Metadata (MessageCount/UnreadCount) stays at full values.
-	if r.URL.Query().Get("unread") == "1" {
+	limit := parseLimitParam(r)
+	unreadTotal := 0
+	unreadHasMore := false
+	if unreadOnly {
+		// ?unread=1: return only unread inbound messages for this agent,
+		// oldest first, bounded so a large backlog cannot produce a huge
+		// response. The client drains it in batches by marking settled
+		// messages read. unread_total/unread_has_more report the full count.
 		filtered := make([]MessageView, 0, len(view.Messages))
 		for _, m := range view.Messages {
 			if m.To == slug && !m.Read {
 				filtered = append(filtered, m)
 			}
 		}
+		unreadTotal = len(filtered)
+		batchLimit := defaultUnreadLimit
+		if limit > 0 {
+			batchLimit = limit
+			if batchLimit > maxUnreadLimit {
+				batchLimit = maxUnreadLimit
+			}
+		}
+		if len(filtered) > batchLimit {
+			filtered = filtered[:batchLimit]
+			unreadHasMore = true
+		}
 		view.Messages = filtered
-	}
-	// Optional ?limit=N: return only the most recent N messages so large
-	// conversations do not force the client to download the full history on
-	// every poll. Metadata (MessageCount/UnreadCount) stays at full values.
-	if limit := parseLimitParam(r); limit > 0 && len(view.Messages) > limit {
+	} else if limit > 0 && len(view.Messages) > limit {
+		// Optional ?limit=N on the full view: return only the most recent N
+		// messages so large conversations do not force the client to download
+		// the full history on every poll. Metadata (MessageCount/UnreadCount)
+		// stays at full values.
 		view.Messages = view.Messages[len(view.Messages)-limit:]
 	}
 	// In the detail response messages reflect the read state the client now has.
@@ -438,12 +530,17 @@ func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request, slug
 	if r.URL.Query().Get("compact") == "1" {
 		view.Messages = nil
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"success":        true,
 		"conversation":   view,
 		"messages":       messages,
 		"unread_cleared": cleared,
-	})
+	}
+	if unreadOnly {
+		resp["unread_total"] = unreadTotal
+		resp["unread_has_more"] = unreadHasMore
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // parseLimitParam reads ?limit=N from the request. Returns 0 when absent or
